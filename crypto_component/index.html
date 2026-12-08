@@ -10,8 +10,8 @@ function b64(bytes){return btoa(String.fromCharCode(...new Uint8Array(bytes)))}
 function unb64(s){return Uint8Array.from(atob(s),c=>c.charCodeAt(0))}
 function hex(bytes){return [...new Uint8Array(bytes)].map(x=>x.toString(16).padStart(2,'0')).join('')}
 function random(n=16){return crypto.getRandomValues(new Uint8Array(n))}
-function action(type,data){parent.postMessage({type:'streamlit:setComponentValue',value:{id:crypto.randomUUID(),type,...data},dataType:'json'},'*')}
-function height(){parent.postMessage({type:'streamlit:setFrameHeight',height:document.body.scrollHeight+8},'*')}
+function action(type,data){parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',value:{id:crypto.randomUUID(),type,...data},dataType:'json'},'*')}
+function height(){parent.postMessage({isStreamlitMessage:true,type:'streamlit:setFrameHeight',height:document.body.scrollHeight+8},'*')}
 async function passKey(pass,salt){const base=await crypto.subtle.importKey('raw',enc.encode(pass),'PBKDF2',false,['deriveKey']);return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:310000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
 async function encryptBackup(jwk,pass){const salt=random(16),iv=random(12),key=await passKey(pass,salt),cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,enc.encode(JSON.stringify(jwk)));return {publicKey:null,keySalt:hex(salt),encryptedPrivateKey:{iv:b64(iv),ciphertext:b64(cipher)}}}
 async function decryptBackup(record,pass){const key=await passKey(pass,unb64(hexToB64(record.keySalt)));const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(record.encryptedPrivateKey.iv)},key,unb64(record.encryptedPrivateKey.ciphertext));return crypto.subtle.importKey('jwk',JSON.parse(dec.decode(plain)),{name:'ECDH',namedCurve:'P-256'},false,['deriveBits'])}
@@ -39,5 +39,6 @@ async function renderNow(){const {keyRecord,user,selectedContact}=args;let conte
 }
 function showError(msg){const el=document.getElementById('err');if(el)el.textContent=msg;else shell('<div class="error">'+esc(msg)+'</div>')}
 window.addEventListener('message',e=>{if(e.data?.type==='streamlit:render'){args=e.data.args||{};render()}});
-parent.postMessage({type:'streamlit:componentReady',apiVersion:1},'*');parent.postMessage({type:'streamlit:setFrameHeight',height:120},'*');
+parent.postMessage({isStreamlitMessage:true,type:'streamlit:componentReady',apiVersion:1},'*');parent.postMessage({isStreamlitMessage:true,type:'streamlit:setFrameHeight',height:120},'*');
 </script></body></html>
+
