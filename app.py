@@ -466,9 +466,10 @@ html, body, [class*="css"] { font-family: system-ui, sans-serif; }
 div[data-testid="stFormSubmitButton"] button { border-radius: 10px; }
 </style>""", unsafe_allow_html=True)
     init_db()
-    bridge = auth_bridge(clear=st.session_state.pop("auth_token_to_clear", False),
+    clear_auth = st.session_state.pop("auth_token_to_clear", False)
+    bridge = auth_bridge(clear=clear_auth,
                          setToken=st.session_state.get("auth_token"), key="auth_bridge")
-    if "user" not in st.session_state and bridge and bridge.get("token"):
+    if not clear_auth and "user" not in st.session_state and bridge and bridge.get("token"):
         user = user_from_session(bridge["token"])
         if user:
             st.session_state.user = user.__dict__
