@@ -22,7 +22,6 @@ import streamlit.components.v1 as components
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("INTRASOCIAL_DB", str(ROOT / "intrasocial.db")))
-crypto_panel = components.declare_component("intrasocial_crypto", path=str(ROOT / "crypto_component"))
 auth_bridge = components.declare_component("intrasocial_auth", path=str(ROOT / "auth_component"))
 
 
@@ -267,17 +266,33 @@ async def fetch_integration_status(name: str, delay: float = 0.04) -> dict[str, 
     return {"service": name, "status": "Ready to connect"}
 
 
-def save_key_record(uid: int, record: dict[str, Any]) -> None:
+def send_direct_message(sender_id: int, recipient_id: int, text: str) -> None:
+    text = text.strip()
+    if sender_id == recipient_id:
+        raise ValueError("Choose another account to start a private chat.")
+    if not text or len(text) > 2000:
+        raise ValueError("Messages must contain 1–2,000 characters.")
+    thread_id = f"{min(sender_id, recipient_id)}:{max(sender_id, recipient_id)}"
     with db() as con:
-        con.execute("UPDATE users SET public_key=?,encrypted_private_key=?,key_salt=? WHERE id=?",
-                    (json.dumps(record["publicKey"]), json.dumps(record["encryptedPrivateKey"]), record["keySalt"], uid))
+        recipient = con.execute("SELECT 1 FROM users WHERE id=?", (recipient_id,)).fetchone()
+        if not recipient:
+            raise ValueError("That account is no longer available.")
+        con.execute("INSERT INTO messages(thread_id,sender_id,recipient_id,envelope,created_at) VALUES(?,?,?,?,?)",
+                     (thread_id, sender_id, recipient_id, json.dumps({"text": text}, ensure_ascii=False), now()))
 
 
-def save_envelopes(uid: int, messages: list[dict[str, Any]]) -> None:
+def load_direct_messages(viewer_id: int, peer_id: int, limit: int = 100) -> list[sqlite3.Row]:
+    if viewer_id == peer_id:
+        return []
+    thread_id = f"{min(viewer_id, peer_id)}:{max(viewer_id, peer_id)}"
     with db() as con:
-        for item in messages[:4]:
-            con.execute("INSERT INTO messages(thread_id,sender_id,recipient_id,envelope,created_at) VALUES(?,?,?,?,?)",
-                        (item["threadId"], item["senderId"], item["recipientId"], json.dumps(item["envelope"]), now()))
+        rows = con.execute("""SELECT m.*,u.display_name AS sender_name
+            FROM messages m JOIN users u ON u.id=m.sender_id
+            WHERE m.thread_id=? AND ((m.sender_id=? AND m.recipient_id=?)
+                 OR (m.sender_id=? AND m.recipient_id=?))
+            ORDER BY m.id DESC LIMIT ?""",
+            (thread_id, viewer_id, peer_id, peer_id, viewer_id, max(1, min(limit, 500)))).fetchall()
+    return list(reversed(rows))
 
 
 def auth_view() -> None:
@@ -427,35 +442,51 @@ async def _integration_statuses() -> list[dict[str, str]]:
 @require_login
 def messages_view(me: User) -> None:
     st.title("Private messages")
-    st.caption("Messages are encrypted in your browser. Unlock your message key to continue.")
+    st.caption("Private one-to-one chats with people in your community.")
     with db() as con:
-        people = con.execute("SELECT id,username,display_name,public_key,encrypted_private_key,key_salt FROM users WHERE id<>? ORDER BY display_name", (me.id,)).fetchall()
-        own_key = con.execute("SELECT public_key,encrypted_private_key,key_salt FROM users WHERE id=?", (me.id,)).fetchone()
-        inbox = con.execute("SELECT * FROM messages WHERE recipient_id=? ORDER BY id DESC LIMIT 100", (me.id,)).fetchall()
-    contacts = [{"id": p["id"], "username": p["username"], "displayName": p["display_name"], "publicKey": json.loads(p["public_key"]) if p["public_key"] else None} for p in people]
-    with st.container(border=True):
-        selected = st.selectbox("To", contacts, format_func=lambda x: f"{x['displayName']} (@{x['username']})" if x else "No teammates yet", index=0 if contacts else None)
-        try:
-            action = crypto_panel(user={"id": me.id, "username": me.username},
-                keyRecord={"publicKey": json.loads(own_key["public_key"]) if own_key and own_key["public_key"] else None,
-                           "encryptedPrivateKey": json.loads(own_key["encrypted_private_key"]) if own_key and own_key["encrypted_private_key"] else None,
-                           "keySalt": own_key["key_salt"] if own_key else None},
-                contacts=contacts,
-                messages=[{"id": x["id"], "threadId": x["thread_id"], "senderId": x["sender_id"], "recipientId": x["recipient_id"], "envelope": json.loads(x["envelope"]), "createdAt": x["created_at"]} for x in inbox],
-                selectedContact=selected,
-                key="crypto")
-            if action and action.get("id") != st.session_state.get("last_crypto_action"):
-                st.session_state.last_crypto_action = action.get("id")
-                if action.get("type") == "key":
-                    save_key_record(me.id, action["record"])
-                    st.rerun(scope="fragment")
-                elif action.get("type") == "send":
-                    save_envelopes(me.id, action["messages"])
-                    st.rerun(scope="fragment")
-        except Exception as exc:
-            st.error(f"Messaging panel could not load: {exc}")
+        people = con.execute("SELECT id,username,display_name FROM users WHERE id<>? ORDER BY display_name", (me.id,)).fetchall()
+    contacts = [dict(p) for p in people]
     if not contacts:
-        st.info("Invite teammates by asking them to create an account on this private server.")
+        st.info("No other accounts yet. Ask a friend to join, then you can message them here.")
+        return
+    with st.container(border=True):
+        selected = st.selectbox("Chat with", contacts,
+                                format_func=lambda x: f"{x['display_name']} (@{x['username']})",
+                                key="direct_message_contact",
+                                on_change=lambda: st.session_state.pop("direct_message_notice", None))
+        st.markdown(f"### {selected['display_name']}  ·  @{selected['username']}")
+        messages = load_direct_messages(me.id, selected["id"])
+        visible_messages = []
+        for row in messages:
+            # Older secure-key messages were saved as a pair of encrypted envelopes.
+            # Ignore the sender's self-copy so it is not shown twice in this normal chat.
+            if row["sender_id"] == me.id and row["recipient_id"] == me.id:
+                continue
+            try:
+                stored = json.loads(row["envelope"])
+            except (TypeError, json.JSONDecodeError):
+                stored = {}
+            text = stored.get("text") if isinstance(stored, dict) else None
+            if text is None:
+                text = "This older message used the previous secure-key format and can’t be displayed here."
+            visible_messages.append((row, text))
+        if visible_messages:
+            for row, text in visible_messages:
+                role = "user" if row["sender_id"] == me.id else "assistant"
+                with st.chat_message(role):
+                    st.caption("You" if row["sender_id"] == me.id else row["sender_name"])
+                    st.text(text)
+                    st.caption(row["created_at"].replace("T", " ").replace("+00:00", " UTC"))
+        else:
+            st.caption(f"Start a private conversation with {selected['display_name']}.")
+        prompt = st.chat_input(f"Message @{selected['username']}", max_chars=2000,
+                               key=f"message_input_{selected['id']}")
+        if prompt:
+            try:
+                send_direct_message(me.id, selected["id"], prompt)
+                st.rerun(scope="fragment")
+            except ValueError as exc:
+                st.error(str(exc))
 
 
 def main() -> None:
