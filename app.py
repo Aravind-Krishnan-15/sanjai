@@ -95,6 +95,12 @@ def init_db() -> None:
             id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
             author_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS post_likes (
+            post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(post_id, user_id)
+        );
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL,
             sender_id INTEGER NOT NULL REFERENCES users(id), recipient_id INTEGER NOT NULL REFERENCES users(id),
@@ -229,18 +235,30 @@ def create_comment(body: str, post_id: int, author_id: int) -> None:
                     (post_id, author_id, body, now()))
 
 
-def feed_pages(page_size: int = 12) -> Iterator[list[sqlite3.Row]]:
+def feed_pages(page_size: int = 12, viewer_id: int | None = None) -> Iterator[list[sqlite3.Row]]:
     """Yield a bounded number of feed rows at a time rather than loading the full feed."""
     offset = 0
     while True:
         with db() as con:
-            page = con.execute("""SELECT p.*,u.username,u.display_name FROM posts p
-              JOIN users u ON u.id=p.author_id ORDER BY p.id DESC LIMIT ? OFFSET ?""",
-                               (page_size, offset)).fetchall()
+            page = con.execute("""SELECT p.*,u.username,u.display_name,
+              (SELECT COUNT(*) FROM post_likes l WHERE l.post_id=p.id) AS like_count,
+              EXISTS(SELECT 1 FROM post_likes l WHERE l.post_id=p.id AND l.user_id=?) AS liked_by_me
+              FROM posts p JOIN users u ON u.id=p.author_id
+              ORDER BY p.id DESC LIMIT ? OFFSET ?""",
+                               (viewer_id, page_size, offset)).fetchall()
         if not page:
             return
         yield page
         offset += len(page)
+
+
+def toggle_post_like(post_id: int, user_id: int) -> None:
+    with db() as con:
+        existing = con.execute("SELECT 1 FROM post_likes WHERE post_id=? AND user_id=?", (post_id, user_id)).fetchone()
+        if existing:
+            con.execute("DELETE FROM post_likes WHERE post_id=? AND user_id=?", (post_id, user_id))
+        else:
+            con.execute("INSERT INTO post_likes(post_id,user_id,created_at) VALUES(?,?,?)", (post_id, user_id, now()))
 
 
 async def fetch_integration_status(name: str, delay: float = 0.04) -> dict[str, str]:
@@ -335,7 +353,7 @@ def app_view() -> None:
                 st.error(str(exc))
         st.divider()
         count = 0
-        for page_rows in feed_pages():
+        for page_rows in feed_pages(viewer_id=me.id):
             for post in page_rows:
                 count += 1
                 with st.container(border=True):
@@ -347,6 +365,10 @@ def app_view() -> None:
                         media_bytes = fp.read_bytes()
                         if post["media_type"].startswith("video/"): st.video(media_bytes, format=post["media_type"])
                         else: st.image(media_bytes, use_container_width=True)
+                    like_label = f"♥ Liked · {post['like_count']}" if post["liked_by_me"] else f"♡ Like · {post['like_count']}"
+                    if st.button(like_label, key=f"like_{post['id']}", type="primary" if post["liked_by_me"] else "secondary"):
+                        toggle_post_like(post["id"], me.id)
+                        st.rerun()
                     if post["author_id"] == me.id:
                         c1,c2=st.columns(2)
                         if c1.button("Edit post", key=f"edit_{post['id']}"):
@@ -426,10 +448,10 @@ def messages_view(me: User) -> None:
                 st.session_state.last_crypto_action = action.get("id")
                 if action.get("type") == "key":
                     save_key_record(me.id, action["record"])
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 elif action.get("type") == "send":
                     save_envelopes(me.id, action["messages"])
-                    st.rerun()
+                    st.rerun(scope="fragment")
         except Exception as exc:
             st.error(f"Messaging panel could not load: {exc}")
     if not contacts:
