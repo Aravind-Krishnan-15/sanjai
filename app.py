@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import uuid
+import secrets
+import sqlite3
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import wraps
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+import streamlit as st
+import streamlit.components.v1 as components
+
+
+ROOT = Path(__file__).resolve().parent
+DB_PATH = Path(os.environ.get("INTRASOCIAL_DB", str(ROOT / "intrasocial.db")))
+crypto_panel = components.declare_component("intrasocial_crypto", path=str(ROOT / "crypto_component"))
+
+
+@dataclass
+class User:
+    id: int
+    username: str
+    display_name: str
+    bio: str = ""
+
+
+@dataclass
+class Post:
+    id: int
+    author_id: int
+    body: str
+    created_at: str
+
+
+@dataclass
+class Comment:
+    id: int
+    post_id: int
+    author_id: int
+    body: str
+    created_at: str
+
+
+@dataclass
+class Message:
+    id: int
+    thread_id: str
+    sender_id: int
+    recipient_id: int
+    envelope: str
+    created_at: str
+
+
+def db() -> sqlite3.Connection:
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    return con
+
+
+def init_db() -> None:
+    with db() as con:
+        con.executescript("""
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL,
+            display_name TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '',
+            password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
+            public_key TEXT, encrypted_private_key TEXT, key_salt TEXT
+        );
+        CREATE TABLE IF NOT EXISTS posts (
+            id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES users(id),
+            body TEXT NOT NULL, created_at TEXT NOT NULL,
+            media_path TEXT NOT NULL DEFAULT '', media_type TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS comments (
+            id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+            author_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL,
+            sender_id INTEGER NOT NULL REFERENCES users(id), recipient_id INTEGER NOT NULL REFERENCES users(id),
+            envelope TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS posts_created ON posts(id DESC);
+        CREATE INDEX IF NOT EXISTS comments_post ON comments(post_id, id);
+        CREATE INDEX IF NOT EXISTS messages_recipient ON messages(recipient_id, id);
+        """)
+        columns = {r[1] for r in con.execute("PRAGMA table_info(posts)")}
+        if "media_path" not in columns: con.execute("ALTER TABLE posts ADD COLUMN media_path TEXT NOT NULL DEFAULT ''")
+        if "media_type" not in columns: con.execute("ALTER TABLE posts ADD COLUMN media_type TEXT NOT NULL DEFAULT ''")
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def require_login(fn: Callable) -> Callable:
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if "user" not in st.session_state:
+            st.info("Sign in to continue.")
+            return None
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def validate_text(limit: int = 2000) -> Callable:
+    def decorate(fn: Callable) -> Callable:
+        @wraps(fn)
+        def wrapper(text: str, *args, **kwargs):
+            value = " ".join(text.strip().split())
+            if not value or len(value) > limit:
+                raise ValueError(f"Please enter 1–{limit} characters.")
+            return fn(value, *args, **kwargs)
+        return wrapper
+    return decorate
+
+
+def password_digest(password: str, salt_hex: str | None = None) -> tuple[str, str]:
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 310_000)
+    return digest.hex(), salt.hex()
+
+
+def get_user(uid: int) -> User | None:
+    with db() as con:
+        row = con.execute("SELECT id,username,display_name,bio FROM users WHERE id=?", (uid,)).fetchone()
+    return User(**dict(row)) if row else None
+
+
+def create_account(username: str, display_name: str, password: str) -> None:
+    username = username.strip().lower()
+    if len(username) < 3 or len(username) > 24 or not username.replace("_", "").isalnum():
+        raise ValueError("Username must be 3–24 letters, numbers, or underscores.")
+    if len(display_name.strip()) < 2 or len(password) < 10:
+        raise ValueError("Use a display name and a password with at least 10 characters.")
+    digest, salt = password_digest(password)
+    with db() as con:
+        con.execute("INSERT INTO users(username,display_name,password_hash,password_salt) VALUES(?,?,?,?)",
+                    (username, display_name.strip()[:60], digest, salt))
+
+
+def authenticate(username: str, password: str) -> User | None:
+    with db() as con:
+        row = con.execute("SELECT * FROM users WHERE username=?", (username.strip().lower(),)).fetchone()
+    if not row:
+        # Keep unknown-user and wrong-password response paths similar.
+        password_digest(password, "00" * 16)
+        return None
+    candidate, _ = password_digest(password, row["password_salt"])
+    if not hmac.compare_digest(candidate, row["password_hash"]):
+        return None
+    return User(row["id"], row["username"], row["display_name"], row["bio"])
+
+
+def create_post(body: str, author_id: int, media_path: str = "", media_type: str = "") -> None:
+    body = " ".join(body.strip().split())
+    if len(body) > 1000 or (not body and not media_path):
+        raise ValueError("Add text or attach a photo/video before sharing.")
+    with db() as con:
+        con.execute("INSERT INTO posts(author_id,body,created_at,media_path,media_type) VALUES(?,?,?,?,?)", (author_id, body, now(), media_path, media_type))
+
+def edit_post(post_id: int, author_id: int, body: str) -> None:
+    with db() as con: con.execute("UPDATE posts SET body=? WHERE id=? AND author_id=?", (body.strip()[:1000], post_id, author_id))
+
+def delete_post(post_id: int, author_id: int) -> None:
+    with db() as con:
+        row = con.execute("SELECT media_path FROM posts WHERE id=? AND author_id=?", (post_id, author_id)).fetchone()
+        if row:
+            con.execute("DELETE FROM posts WHERE id=? AND author_id=?", (post_id, author_id))
+            if row["media_path"]:
+                try: (ROOT / row["media_path"]).unlink(missing_ok=True)
+                except OSError: pass
+
+
+@validate_text(500)
+def create_comment(body: str, post_id: int, author_id: int) -> None:
+    with db() as con:
+        con.execute("INSERT INTO comments(post_id,author_id,body,created_at) VALUES(?,?,?,?)",
+                    (post_id, author_id, body, now()))
+
+
+def feed_pages(page_size: int = 12) -> Iterator[list[sqlite3.Row]]:
+    """Yield a bounded number of feed rows at a time rather than loading the full feed."""
+    offset = 0
+    while True:
+        with db() as con:
+            page = con.execute("""SELECT p.*,u.username,u.display_name FROM posts p
+              JOIN users u ON u.id=p.author_id ORDER BY p.id DESC LIMIT ? OFFSET ?""",
+                               (page_size, offset)).fetchall()
+        if not page:
+            return
+        yield page
+        offset += len(page)
+
+
+async def fetch_integration_status(name: str, delay: float = 0.04) -> dict[str, str]:
+    """Async placeholder for a configured internal directory/calendar API integration."""
+    await asyncio.sleep(delay)
+    return {"service": name, "status": "Ready to connect"}
+
+
+def save_key_record(uid: int, record: dict[str, Any]) -> None:
+    with db() as con:
+        con.execute("UPDATE users SET public_key=?,encrypted_private_key=?,key_salt=? WHERE id=?",
+                    (json.dumps(record["publicKey"]), json.dumps(record["encryptedPrivateKey"]), record["keySalt"], uid))
+
+
+def save_envelopes(uid: int, messages: list[dict[str, Any]]) -> None:
+    with db() as con:
+        for item in messages[:4]:
+            con.execute("INSERT INTO messages(thread_id,sender_id,recipient_id,envelope,created_at) VALUES(?,?,?,?,?)",
+                        (item["threadId"], item["senderId"], item["recipientId"], json.dumps(item["envelope"]), now()))
+
+
+def auth_view() -> None:
+    st.markdown("## IntraSocial")
+    st.caption("Your team's private space")
+    login_tab, signup_tab = st.tabs(["Sign in", "Create account"])
+    with login_tab:
+        with st.form("login"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in", use_container_width=True)
+        if submitted:
+            user = authenticate(username, password)
+            if user:
+                st.session_state.user = user.__dict__
+                st.rerun()
+            st.error("That username and password combination was not recognized.")
+    with signup_tab:
+        with st.form("signup"):
+            display = st.text_input("Name")
+            username = st.text_input("Username", help="3–24 letters, numbers, or underscores")
+            password = st.text_input("Password", type="password", help="At least 10 characters")
+            submitted = st.form_submit_button("Create account", use_container_width=True)
+        if submitted:
+            try:
+                create_account(username, display, password)
+                st.success("Account created. Sign in to get started.")
+            except sqlite3.IntegrityError:
+                st.error("That username is already in use.")
+            except ValueError as exc:
+                st.error(str(exc))
+
+
+@require_login
+def app_view() -> None:
+    me = User(**st.session_state.user)
+    with st.sidebar:
+        st.markdown("### IntraSocial")
+        st.write(f"Signed in as **{me.display_name}**")
+        page = st.radio("Navigate", ["Home", "Messages", "Profile", "About"], label_visibility="collapsed")
+        if st.button("Sign out", use_container_width=True):
+            del st.session_state.user
+            st.rerun()
+
+    if page == "Home":
+        st.title("Your community")
+        st.caption("Share an update with your team.")
+        with st.form("new_post", clear_on_submit=True):
+            body = st.text_area("What's happening?", max_chars=1000, label_visibility="collapsed", placeholder="Share a photo, video, or thought…")
+            media = st.file_uploader("Add a photo or video", type=["png","jpg","jpeg","webp","gif","mp4","webm","mov"], accept_multiple_files=False)
+            if media:
+                if media.type.startswith("video/"):
+                    st.video(media.getvalue(), format=media.type)
+                else:
+                    st.image(media.getvalue(), use_container_width=True)
+            posted = st.form_submit_button("Share update", type="primary")
+        if posted:
+            try:
+                saved_path = ""; media_type = ""
+                if media:
+                    if media.size > 25 * 1024 * 1024: raise ValueError("Media must be under 25 MB.")
+                    media_dir = ROOT / "media"; media_dir.mkdir(exist_ok=True)
+                    suffix = Path(media.name).suffix.lower(); saved_path = f"media/{uuid.uuid4().hex}{suffix}"
+                    (ROOT / saved_path).write_bytes(media.getvalue()); media_type = media.type or ""
+                create_post(body, me.id, saved_path, media_type)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+        st.divider()
+        count = 0
+        for page_rows in feed_pages():
+            for post in page_rows:
+                count += 1
+                with st.container(border=True):
+                    st.markdown(f"**{post['display_name']}** · @{post['username']}")
+                    st.caption(post["created_at"].replace("T", " ").replace("+00:00", " UTC"))
+                    st.write(post["body"])
+                    if post["media_path"] and (ROOT / post["media_path"]).is_file():
+                        fp = ROOT / post["media_path"]
+                        media_bytes = fp.read_bytes()
+                        if post["media_type"].startswith("video/"): st.video(media_bytes, format=post["media_type"])
+                        else: st.image(media_bytes, use_container_width=True)
+                    if post["author_id"] == me.id:
+                        c1,c2=st.columns(2)
+                        if c1.button("Edit post", key=f"edit_{post['id']}"):
+                            st.session_state[f"editing_{post['id']}"]=True
+                        if c2.button("Delete", key=f"delete_{post['id']}"):
+                            delete_post(post["id"], me.id); st.rerun()
+                        if st.session_state.get(f"editing_{post['id']}"):
+                            with st.form(f"editform_{post['id']}"):
+                                updated=st.text_area("Edit text", value=post["body"], max_chars=1000)
+                                if st.form_submit_button("Save changes"):
+                                    edit_post(post["id"], me.id, updated); st.session_state.pop(f"editing_{post['id']}",None); st.rerun()
+                    with db() as con:
+                        comments = con.execute("SELECT c.*,u.display_name FROM comments c JOIN users u ON u.id=c.author_id WHERE post_id=? ORDER BY c.id", (post["id"],)).fetchall()
+                    for c in comments:
+                        st.caption(f"{c['display_name']}: {c['body']}")
+                    with st.form(f"comment_{post['id']}", clear_on_submit=True):
+                        text = st.text_input("Add a comment", max_chars=500)
+                        if st.form_submit_button("Comment"):
+                            try:
+                                create_comment(text, post["id"], me.id)
+                                st.rerun()
+                            except ValueError as exc:
+                                st.error(str(exc))
+        if not count:
+            st.info("No updates yet. Share the first one.")
+
+    elif page == "Messages":
+        messages_view(me)
+    elif page == "Profile":
+        st.title("Your profile")
+        with st.form("profile"):
+            name = st.text_input("Display name", value=me.display_name, max_chars=60)
+            bio = st.text_area("About you", value=me.bio, max_chars=300)
+            if st.form_submit_button("Save profile", type="primary"):
+                if len(name.strip()) < 2:
+                    st.error("Please enter a display name.")
+                else:
+                    with db() as con:
+                        con.execute("UPDATE users SET display_name=?,bio=? WHERE id=?", (name.strip(), bio.strip(), me.id))
+                    st.session_state.user = get_user(me.id).__dict__
+                    st.success("Profile saved.")
+    else:
+        st.title("About IntraSocial")
+        st.write("A simple internal social space for team updates and private conversations.")
+        st.subheader("Integrations")
+        statuses = asyncio.run(_integration_statuses())
+        for status in statuses:
+            st.caption(f"{status['service']} · {status['status']}")
+
+
+async def _integration_statuses() -> list[dict[str, str]]:
+    return await asyncio.gather(fetch_integration_status("People directory"), fetch_integration_status("Team calendar"))
+
+
+@require_login
+def messages_view(me: User) -> None:
+    st.title("Private messages")
+    st.caption("Messages are encrypted in your browser. Unlock your message key to continue.")
+    with db() as con:
+        people = con.execute("SELECT id,username,display_name,public_key,encrypted_private_key,key_salt FROM users WHERE id<>? ORDER BY display_name", (me.id,)).fetchall()
+        own_key = con.execute("SELECT public_key,encrypted_private_key,key_salt FROM users WHERE id=?", (me.id,)).fetchone()
+        inbox = con.execute("SELECT * FROM messages WHERE recipient_id=? ORDER BY id DESC LIMIT 100", (me.id,)).fetchall()
+    contacts = [{"id": p["id"], "username": p["username"], "displayName": p["display_name"], "publicKey": json.loads(p["public_key"]) if p["public_key"] else None} for p in people]
+    with st.container(border=True):
+        selected = st.selectbox("To", contacts, format_func=lambda x: f"{x['displayName']} (@{x['username']})" if x else "No teammates yet", index=0 if contacts else None)
+        try:
+            action = crypto_panel(user={"id": me.id, "username": me.username},
+                keyRecord={"publicKey": json.loads(own_key["public_key"]) if own_key and own_key["public_key"] else None,
+                           "encryptedPrivateKey": json.loads(own_key["encrypted_private_key"]) if own_key and own_key["encrypted_private_key"] else None,
+                           "keySalt": own_key["key_salt"] if own_key else None},
+                contacts=contacts,
+                messages=[{"id": x["id"], "threadId": x["thread_id"], "senderId": x["sender_id"], "recipientId": x["recipient_id"], "envelope": json.loads(x["envelope"]), "createdAt": x["created_at"]} for x in inbox],
+                selectedContact=selected,
+                key="crypto")
+            if action and action.get("id") != st.session_state.get("last_crypto_action"):
+                st.session_state.last_crypto_action = action.get("id")
+                if action.get("type") == "key":
+                    save_key_record(me.id, action["record"])
+                    st.rerun()
+                elif action.get("type") == "send":
+                    save_envelopes(me.id, action["messages"])
+                    st.rerun()
+        except Exception as exc:
+            st.error(f"Messaging panel could not load: {exc}")
+    if not contacts:
+        st.info("Invite teammates by asking them to create an account on this private server.")
+
+
+def main() -> None:
+    st.set_page_config(page_title="IntraSocial", layout="centered", initial_sidebar_state="expanded")
+    st.markdown("""<style>
+html, body, [class*="css"] { font-family: system-ui, sans-serif; }
+@media (max-width: 700px) { .block-container { padding: 1rem 1rem 3rem; } }
+div[data-testid="stFormSubmitButton"] button { border-radius: 10px; }
+</style>""", unsafe_allow_html=True)
+    init_db()
+    if "user" in st.session_state:
+        app_view()
+    else:
+        auth_view()
+
+
+if __name__ == "__main__":
+    main()
