@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>html,body{margin:0;padding:0;overflow:hidden}</style></head><body>
+<script>
+const KEY='intrasocial.auth.v1';
+let lastTokenSent='';
+function sendToken(token){
+  if(!token || token===lastTokenSent)return;
+  lastTokenSent=token;
+  parent.postMessage({type:'streamlit:setComponentValue',value:{token},dataType:'json'},'*');
+}
+function render(args){
+  if(args.clear){localStorage.removeItem(KEY);lastTokenSent='';return;}
+  if(args.setToken){localStorage.setItem(KEY,args.setToken);return;}
+  sendToken(localStorage.getItem(KEY));
+}
+window.addEventListener('message',event=>{
+  if(event.data?.type==='streamlit:render')render(event.data.args||{});
+});
+parent.postMessage({type:'streamlit:componentReady',apiVersion:1},'*');
+parent.postMessage({type:'streamlit:setFrameHeight',height:1},'*');
+</script></body></html>
+
