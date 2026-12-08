@@ -1,6 +1,6 @@
 # IntraSocial
 
-A small, self-hosted internal social network built with Streamlit and SQLite. It includes account registration and login, profiles, posts, comments, a chronological feed, and browser-encrypted direct messages.
+A small, self-hosted internal social network built with Streamlit and SQLite. It includes account registration and login, profiles, posts, comments, a chronological feed, likes, and one-to-one direct messages.
 
 ## Streamlit Community Cloud
 
@@ -22,11 +22,11 @@ The SQLite database is created in this folder on first launch. Keep it and its b
 
 An optional REST API is included. In a second terminal, run `uvicorn api:app --host 127.0.0.1 --port 8000`. Interactive API documentation is available at `http://127.0.0.1:8000/docs`. Set a long random `INTRASOCIAL_TOKEN_SECRET` before exposing the API beyond localhost.
 
-## Direct message encryption
+## Direct messages
 
-Messages use Web Crypto in the browser: P-256 ECDH, HKDF-SHA-256, and AES-GCM. Each message is encrypted separately for the sender and recipient. The app server stores encrypted private-key backups and message ciphertext; the private key backup is protected by a separate passphrase that is never sent to the server. Losing that passphrase means the encrypted history cannot be recovered. A new device can restore the key using the encrypted backup and passphrase.
+Direct messages are stored by the app server and shown only in the conversation between the sender and recipient. No separate messaging key or passphrase is required. Message text is stored in the SQLite database, so anyone with direct access to that database can read it. Use HTTPS, restrict database access, and use managed persistent storage for a public deployment.
 
-This is a functional single-server prototype, not a security-audited communications product. For deployment, serve only over HTTPS, set strong Streamlit secrets and host controls, secure and back up the database, rate-limit login, and obtain an independent cryptographic review. Browser extensions, compromised devices, and account impersonation remain outside this prototype's protections. Public-key authenticity is currently tied to the authenticated account and database; there is no out-of-band fingerprint verification.
+This is a functional single-server prototype, not a security-audited communications product. Secure and back up the database, rate-limit login, and use a managed database before relying on the service for real users.
 
 ## Included concepts
 
@@ -35,3 +35,4 @@ This is a functional single-server prototype, not a security-audited communicati
 - Generator-based paginated feed loading
 - Async external integration health check example
 - SQLite persistence with parameterized SQL and password hashing
+
