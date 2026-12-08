@@ -224,8 +224,23 @@ def save_envelopes(uid: int, messages: list[dict[str, Any]]) -> None:
 
 def auth_view() -> None:
     st.markdown("## IntraSocial")
-    st.caption("Your team's private space")
-    login_tab, signup_tab = st.tabs(["Sign in", "Create account"])
+    st.caption("Open to everyone with the link · No invitation needed")
+    signup_tab, login_tab = st.tabs(["Join IntraSocial", "Sign in"])
+    with signup_tab:
+        st.write("Create a free account to join the community.")
+        with st.form("signup"):
+            display = st.text_input("Name")
+            username = st.text_input("Username", help="3–24 letters, numbers, or underscores")
+            password = st.text_input("Password", type="password", help="At least 10 characters")
+            submitted = st.form_submit_button("Create account", type="primary", use_container_width=True)
+        if submitted:
+            try:
+                create_account(username, display, password)
+                st.success("Account created. Open Sign in to continue.")
+            except sqlite3.IntegrityError:
+                st.error("That username is already in use.")
+            except ValueError as exc:
+                st.error(str(exc))
     with login_tab:
         with st.form("login"):
             username = st.text_input("Username")
@@ -237,20 +252,6 @@ def auth_view() -> None:
                 st.session_state.user = user.__dict__
                 st.rerun()
             st.error("That username and password combination was not recognized.")
-    with signup_tab:
-        with st.form("signup"):
-            display = st.text_input("Name")
-            username = st.text_input("Username", help="3–24 letters, numbers, or underscores")
-            password = st.text_input("Password", type="password", help="At least 10 characters")
-            submitted = st.form_submit_button("Create account", use_container_width=True)
-        if submitted:
-            try:
-                create_account(username, display, password)
-                st.success("Account created. Sign in to get started.")
-            except sqlite3.IntegrityError:
-                st.error("That username is already in use.")
-            except ValueError as exc:
-                st.error(str(exc))
 
 
 @require_login
