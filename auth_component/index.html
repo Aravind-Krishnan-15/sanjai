@@ -7,7 +7,7 @@ let lastTokenSent='';
 function sendToken(token){
   if(!token || token===lastTokenSent)return;
   lastTokenSent=token;
-  parent.postMessage({type:'streamlit:setComponentValue',value:{token},dataType:'json'},'*');
+  parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',value:{token},dataType:'json'},'*');
 }
 function render(args){
   if(args.clear){localStorage.removeItem(KEY);lastTokenSent='';return;}
@@ -17,7 +17,7 @@ function render(args){
 window.addEventListener('message',event=>{
   if(event.data?.type==='streamlit:render')render(event.data.args||{});
 });
-parent.postMessage({type:'streamlit:componentReady',apiVersion:1},'*');
-parent.postMessage({type:'streamlit:setFrameHeight',height:1},'*');
+parent.postMessage({isStreamlitMessage:true,type:'streamlit:componentReady',apiVersion:1},'*');
+parent.postMessage({isStreamlitMessage:true,type:'streamlit:setFrameHeight',height:1},'*');
 </script></body></html>
 
