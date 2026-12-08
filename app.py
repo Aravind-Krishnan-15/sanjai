@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -22,6 +23,7 @@ import streamlit.components.v1 as components
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("INTRASOCIAL_DB", str(ROOT / "intrasocial.db")))
 crypto_panel = components.declare_component("intrasocial_crypto", path=str(ROOT / "crypto_component"))
+auth_bridge = components.declare_component("intrasocial_auth", path=str(ROOT / "auth_component"))
 
 
 @dataclass
@@ -59,11 +61,19 @@ class Message:
     created_at: str
 
 
-def db() -> sqlite3.Connection:
+@contextmanager
+def db() -> Iterator[sqlite3.Connection]:
     con = sqlite3.connect(DB_PATH, timeout=10)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
-    return con
+    try:
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
 
 def init_db() -> None:
@@ -89,6 +99,10 @@ def init_db() -> None:
             id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL,
             sender_id INTEGER NOT NULL REFERENCES users(id), recipient_id INTEGER NOT NULL REFERENCES users(id),
             envelope TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS login_sessions (
+            token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            expires_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS posts_created ON posts(id DESC);
         CREATE INDEX IF NOT EXISTS comments_post ON comments(post_id, id);
@@ -160,6 +174,32 @@ def authenticate(username: str, password: str) -> User | None:
     if not hmac.compare_digest(candidate, row["password_hash"]):
         return None
     return User(row["id"], row["username"], row["display_name"], row["bio"])
+
+
+def create_login_session(user_id: int) -> str:
+    token = secrets.token_urlsafe(36)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    with db() as con:
+        con.execute("DELETE FROM login_sessions WHERE expires_at < ?", (int(time.time()),))
+        con.execute("INSERT INTO login_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)",
+                    (token_hash, user_id, int(time.time()) + 30 * 24 * 60 * 60))
+    return token
+
+
+def user_from_session(token: str) -> User | None:
+    if not token or len(token) > 128:
+        return None
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    with db() as con:
+        row = con.execute("SELECT u.id,u.username,u.display_name,u.bio FROM login_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>=?",
+                          (token_hash, int(time.time()))).fetchone()
+    return User(**dict(row)) if row else None
+
+
+def revoke_login_session(token: str) -> None:
+    if token:
+        with db() as con:
+            con.execute("DELETE FROM login_sessions WHERE token_hash=?", (hashlib.sha256(token.encode()).hexdigest(),))
 
 
 def create_post(body: str, author_id: int, media_path: str = "", media_type: str = "") -> None:
@@ -250,6 +290,7 @@ def auth_view() -> None:
             user = authenticate(username, password)
             if user:
                 st.session_state.user = user.__dict__
+                st.session_state.auth_token = create_login_session(user.id)
                 st.rerun()
             st.error("That username and password combination was not recognized.")
 
@@ -262,7 +303,10 @@ def app_view() -> None:
         st.write(f"Signed in as **{me.display_name}**")
         page = st.radio("Navigate", ["Home", "Messages", "Profile", "About"], label_visibility="collapsed")
         if st.button("Sign out", use_container_width=True):
+            revoke_login_session(st.session_state.get("auth_token", ""))
+            st.session_state.auth_token_to_clear = True
             del st.session_state.user
+            st.session_state.pop("auth_token", None)
             st.rerun()
 
     if page == "Home":
@@ -357,6 +401,7 @@ async def _integration_statuses() -> list[dict[str, str]]:
     return await asyncio.gather(fetch_integration_status("People directory"), fetch_integration_status("Team calendar"))
 
 
+@st.fragment(run_every=2)
 @require_login
 def messages_view(me: User) -> None:
     st.title("Private messages")
@@ -399,6 +444,16 @@ html, body, [class*="css"] { font-family: system-ui, sans-serif; }
 div[data-testid="stFormSubmitButton"] button { border-radius: 10px; }
 </style>""", unsafe_allow_html=True)
     init_db()
+    bridge = auth_bridge(clear=st.session_state.pop("auth_token_to_clear", False),
+                         setToken=st.session_state.get("auth_token"), key="auth_bridge")
+    if "user" not in st.session_state and bridge and bridge.get("token"):
+        user = user_from_session(bridge["token"])
+        if user:
+            st.session_state.user = user.__dict__
+            st.session_state.auth_token = bridge["token"]
+        else:
+            st.session_state.auth_token_to_clear = True
+            st.rerun()
     if "user" in st.session_state:
         app_view()
     else:
@@ -407,3 +462,4 @@ div[data-testid="stFormSubmitButton"] button { border-radius: 10px; }
 
 if __name__ == "__main__":
     main()
+
